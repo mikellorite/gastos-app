@@ -347,8 +347,8 @@ function vBizum(m) {
     const rech = p.decision === "No";
     const badge = rech ? `<span class="badge no">No: el gasto cuenta</span>` : p.decision === "Sí" ? `<span class="badge si">Confirmado</span>` : `<span class="badge">Automático</span>`;
     html += `<div class="par ${rech ? "rechazado" : ""}">
-      <div class="lado"><div class="c"><div class="tachado">${esc(p.cg)}</div><div class="f">Gasto · ${fechaCorta(p.fg)}</div></div><div class="imp">${fmt(-p.ig)}</div></div>
-      <div class="flecha">compensado con</div>
+      <div class="lado"><div class="c"><div class="tachado">${esc(p.cg)}</div><div class="f">Gasto · ${fechaCorta(p.fg)}</div></div><div class="imp">${fmt(-(p.it ?? p.ig))}</div></div>
+      <div class="flecha">${fmt(p.ig)} compensados con</div>
       <div class="lado"><div class="c"><div>${esc(p.cb)}</div><div class="f">Bizum · ${fechaCorta(p.fb)}</div></div><div class="imp" style="color:var(--bien)">+${fmt(p.ib)}</div></div>
       <div class="pie"><span>${esc(p.motivo)}</span>${badge}</div></div>`;
   }
