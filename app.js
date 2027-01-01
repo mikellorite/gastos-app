@@ -1,5 +1,6 @@
-/* Roses Bank Registery: app de sólo lectura. Descarga datos.enc (cifrado en el PC), lo descifra con tu
-   contraseña en el propio iPhone y enseña resúmenes y gráficas. No envía nada a ningún sitio. */
+/* Roses Bank Registery. Descarga datos.enc (cifrado en el PC), lo descifra con tu contraseña en el propio
+   iPhone y enseña resúmenes y gráficas. Los cambios (agrupar gastos, Bizums) no salen a internet: la app abre
+   el Atajo de iOS «Gastos orden», que se los pasa al PC por Tailscale + SSH (movil.py). */
 "use strict";
 
 const CLAVE_PASS = "gastos.pass";
@@ -23,6 +24,11 @@ let D = null;            // datos descifrados
 let iMes = 0;            // índice del mes seleccionado
 let vista = "resumen";
 let filtroCat = "Todas";
+let modoSel = false;          // eligiendo gastos para agrupar
+const elegidos = new Set();   // ids elegidos para agrupar
+const abiertos = new Set();   // ids con el desplegable abierto
+let enviado = "";             // último cambio mandado al PC
+const ATAJO = "Gastos orden";
 
 /* ------------------------------------------------------------------ */
 /* Datos: descarga + descifrado                                        */
@@ -324,21 +330,98 @@ function vGastos(m) {
   const lista = delMes.filter((g) => filtroCat === "Todas" || g.cat === filtroCat).sort((a, b) => b.f.localeCompare(a.f));
   const total = lista.reduce((s, g) => s + g.imp, 0);
   let html = `<div class="chips">${cats.map((c) => `<button class="chip ${c === filtroCat ? "activa" : ""}" data-cat="${esc(c)}">${c === "Todas" ? "Todas" : (ICONOS[c] || "") + " " + esc(c)}</button>`).join("")}</div>`;
+  if (enviado) html += `<div class="aviso">${esc(enviado)} Cuando el PC termine (1 o 2 minutos), cierra y vuelve a abrir la app para verlo.</div>`;
+  html += modoSel
+    ? `<div class="barra-sel"><span>Toca los gastos que quieres juntar</span><button class="btn-sec" data-acc="cancelar-sel">Cancelar</button></div>`
+    : `<div class="barra-sel"><span>Toca un gasto para ver su detalle</span><button class="btn-sec" data-acc="modo-sel">Agrupar gastos</button></div>`;
   if (!lista.length) return html + `<div class="lista"><div class="vacio">Sin gastos.</div></div>`;
   html += `<div class="lista">`;
   let dia = "";
   for (const g of lista) {
     if (g.f !== dia) { dia = g.f; html += `<div class="dia">${fechaLarga(g.f)}</div>`; }
-    html += `<div class="item"><div class="ico">${ICONOS[g.cat] || "•"}</div><div class="txt"><div class="t1">${esc(g.c)}</div>
-      <div class="t2">${esc(g.cat)} · ${g.tipo}${g.o === "Manual" ? " · Manual" : ""}</div></div><div class="imp">${fmt(-g.imp)}</div></div>`;
+    const extra = [g.partes && `${g.partes.length} gastos`, g.biz && `${g.biz.length} Bizum`].filter(Boolean).join(" · ");
+    const sel = modoSel && g.id ? `<div class="marca ${elegidos.has(g.id) ? "on" : ""}">${elegidos.has(g.id) ? "✓" : ""}</div>` : "";
+    html += `<div class="item ${g.id ? "toca" : ""}" ${g.id ? `data-gasto="${esc(g.id)}"` : ""}>${sel}<div class="ico">${ICONOS[g.cat] || "•"}</div><div class="txt"><div class="t1">${esc(g.c)}</div>
+      <div class="t2">${esc(g.cat)} · ${g.tipo}${g.o === "Manual" ? " · Manual" : ""}${extra ? " · " + extra : ""}</div></div><div class="imp">${fmt(-g.imp || 0)}</div>${g.id && !modoSel ? `<div class="chev">${abiertos.has(g.id) ? "⌃" : "⌄"}</div>` : ""}</div>`;
+    if (g.id && !modoSel && abiertos.has(g.id)) html += detalleGasto(g);
   }
-  return html + `<div class="total-lista"><span>Total${filtroCat !== "Todas" ? " " + esc(filtroCat) : ""}</span><span>${fmt(total)}</span></div></div>`;
+  html += `<div class="total-lista"><span>Total${filtroCat !== "Todas" ? " " + esc(filtroCat) : ""}</span><span>${fmt(total)}</span></div></div>`;
+  if (modoSel) html += `<div class="barra-agrupar"><button data-acc="agrupar" ${elegidos.size < 2 ? "disabled" : ""}>Agrupar ${elegidos.size} gastos</button></div>`;
+  return html;
+}
+
+// Desplegable de un gasto: los gastos reales que lo forman, los Bizums que lo compensan y qué se puede hacer
+function detalleGasto(g) {
+  const fila = (ico, c, f, imp, extra = "") => `<div class="sub-item"><span class="sico">${ico}</span><div class="txt"><div class="t1">${esc(c)}</div><div class="t2">${f}</div></div><div class="imp ${imp > 0 ? "pos" : ""}">${imp > 0 ? "+" : ""}${fmt(imp)}</div>${extra}</div>`;
+  let h = `<div class="detalle">`;
+  for (const p of g.partes || []) h += fila("🧾", p.c, "Gasto · " + fechaCorta(p.f), -p.imp);
+  for (const b of g.biz || []) {
+    h += fila(b.pend ? "⏳" : "📲", b.c, (b.pend ? "Bizum pendiente (inventado)" : "Bizum") + " · " + fechaCorta(b.f), b.imp,
+      `<button class="quitar" data-acc="${b.pend ? "borrar" : "desvincular"}" data-g="${esc(g.id)}" data-b="${esc(b.id)}" aria-label="Quitar Bizum">✕</button>`);
+  }
+  if (g.biz) h += `<div class="cuenta"><span>Gastado ${fmt(g.bruto)} − Bizums ${fmt(g.biz.reduce((s, b) => s + b.imp, 0))}</span><b>${fmt(g.imp)}</b></div>`;
+  h += `<div class="acciones"><button class="btn-sec" data-acc="bizum" data-g="${esc(g.id)}">+ Bizum recibido</button>
+    <button class="btn-sec" data-acc="pendiente" data-g="${esc(g.id)}">+ Bizum que no ha llegado</button>
+    ${g.id.startsWith("grp_") ? `<button class="btn-sec" data-acc="desagrupar" data-g="${esc(g.id)}">Desagrupar</button>` : ""}</div>`;
+  return h + `</div>`;
+}
+
+/* ---------- Cambios: se mandan al PC por el Atajo ---------- */
+const hex = (t) => Array.from(new TextEncoder().encode(t), (b) => b.toString(16).padStart(2, "0")).join("");
+const gastoPorId = (id) => D.gastos.find((g) => g.id === id);
+
+function enviar(orden, que) {
+  if (!confirm(`${que}\n\nSe abrirá el Atajo «${ATAJO}» para mandárselo al PC (tiene que estar encendido).`)) return;
+  enviado = `Enviado: ${que}.`;
+  modoSel = false; elegidos.clear();
+  pintar();
+  location.href = `shortcuts://run-shortcut?name=${encodeURIComponent(ATAJO)}&input=text&text=${encodeURIComponent(orden)}`;
+}
+
+// Bizums que se pueden añadir a un gasto: los sueltos (están en Ingresos) y los que ya compensan otro gasto
+function hojaBizums(g) {
+  const cerca = (f) => Math.abs(new Date(f) - new Date(g.f));
+  const opciones = [
+    ...D.ingresos.filter((i) => i.id && i.tipo.startsWith("Bizum")).map((i) => ({ ...i, donde: "" })),
+    ...D.gastos.filter((o) => o.id !== g.id).flatMap((o) => (o.biz || []).filter((b) => !b.pend).map((b) => ({ ...b, donde: o.c }))),
+  ].sort((a, b) => cerca(a.f) - cerca(b.f)).slice(0, 40);
+  const hoja = $("#hoja");
+  hoja.innerHTML = `<div class="hoja-caja"><div class="hoja-cab"><b>Bizum para «${esc(g.c)}»</b><button data-acc="cerrar-hoja" class="btn-sec">Cerrar</button></div>
+    ${opciones.length ? opciones.map((b) => `<button class="item toca" data-acc="elegir-bizum" data-g="${esc(g.id)}" data-b="${esc(b.id)}">
+      <div class="txt"><div class="t1">${esc(b.c)}</div><div class="t2">${fechaCorta(b.f)}${b.donde ? " · ahora en " + esc(b.donde) : " · suelto"}</div></div>
+      <div class="imp pos">+${fmt(b.imp)}</div></button>`).join("") : `<div class="vacio">No hay Bizums recibidos para elegir.</div>`}</div>`;
+  hoja.hidden = false;
+}
+
+function accion(el) {
+  const a = el.dataset.acc, g = el.dataset.g && gastoPorId(el.dataset.g), b = el.dataset.b;
+  if (a === "modo-sel") { modoSel = true; elegidos.clear(); pintar(); }
+  else if (a === "cancelar-sel") { modoSel = false; elegidos.clear(); pintar(); }
+  else if (a === "agrupar") {
+    const sel = D.gastos.filter((x) => elegidos.has(x.id));
+    const grupo = sel.find((x) => x.id.startsWith("grp_"));
+    const nombre = (prompt("Nombre del gasto conjunto (p. ej. Salida fiesta sábado):", grupo ? grupo.c.replace(/ \(neto tras Bizum\)$/, "") : "") || "").trim().slice(0, 60);
+    if (nombre) enviar(`agrupar ${hex(nombre)} ${[...elegidos].join(" ")}`, `juntar ${sel.length} gastos en «${nombre}»`);
+  }
+  else if (a === "desagrupar" && g) enviar(`desagrupar ${g.id}`, `deshacer el gasto conjunto «${g.c}»`);
+  else if (a === "bizum" && g) hojaBizums(g);
+  else if (a === "cerrar-hoja") $("#hoja").hidden = true;
+  else if (a === "elegir-bizum" && g) { $("#hoja").hidden = true; enviar(`vincular ${g.id} ${b}`, `añadir el Bizum a «${g.c}»`); }
+  else if (a === "pendiente" && g) {
+    const quien = (prompt("¿De quién es el Bizum que aún no ha llegado?") || "").trim().slice(0, 40);
+    if (!quien) return;
+    const imp = (prompt(`¿Cuánto te va a mandar ${quien}? (p. ej. 5,60)`) || "").trim();
+    if (!/^\d{1,5}([.,]\d{1,2})?$/.test(imp) || !(parseFloat(imp.replace(",", ".")) > 0)) { if (imp) alert("Importe no válido. Escríbelo como 5,60"); return; }
+    enviar(`pendiente ${g.id} ${imp} ${hex(quien)}`, `añadir un Bizum pendiente de ${quien} (${imp} €) a «${g.c}»`);
+  }
+  else if (a === "desvincular" && g) enviar(`desvincular ${g.id} ${b}`, `quitar ese Bizum de «${g.c}» (volverá a contar como ingreso)`);
+  else if (a === "borrar" && g) enviar(`borrar ${b}`, `borrar el Bizum inventado de «${g.c}»`);
 }
 
 /* ---------- Bizum ---------- */
 function vBizum(m) {
   const pares = D.excluidos.filter((x) => x.mes === m.mes);
-  let html = `<div class="aviso">Gastos que no cuentan porque te los devolvieron por Bizum. Si alguno está mal, cámbialo a <b>No</b> en la hoja «Bizum excluidos» del Excel del PC; se verá aquí el domingo.</div>`;
+  let html = `<div class="aviso">Gastos que no cuentan porque te los devolvieron por Bizum. Si alguno está mal, ábrelo en la pestaña <b>Gastos</b> y quita o añade el Bizum desde allí.</div>`;
   if (!pares.length) return html + `<div class="lista"><div class="vacio">No hay Bizum excluidos este mes.</div></div>`;
   const activos = pares.filter((p) => p.decision !== "No");
   html += `<div class="kpis"><div class="kpi"><div class="etq">Gastos compensados</div><div class="val">${activos.length}</div></div>
@@ -388,6 +471,16 @@ $("#mes-sig").addEventListener("click", () => { if (iMes < D.meses.length - 1) {
 document.querySelectorAll(".pestanas button").forEach((b) => b.addEventListener("click", () => {
   vista = b.dataset.ir; pintar(); window.scrollTo(0, 0);
 }));
+document.addEventListener("click", (e) => {
+  const acc = e.target.closest("[data-acc]");
+  if (acc && D) { accion(acc); return; }
+  const it = e.target.closest("[data-gasto]");
+  if (it && vista === "gastos") {
+    const id = it.dataset.gasto, s = modoSel ? elegidos : abiertos;
+    s.has(id) ? s.delete(id) : s.add(id);
+    pintar(); return;
+  }
+});
 $(".contenido").addEventListener("click", (e) => {
   const chip = e.target.closest("[data-cat]");
   if (chip) { filtroCat = chip.dataset.cat; pintar(); return; }
@@ -401,7 +494,7 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && D) {
     const pass = lsGet(CLAVE_PASS);
     if (pass) obtenerSobre().then((s) => s.generado !== D.generado ? descifrar(s, pass) : null)
-      .then((nuevo) => { if (nuevo) { D = nuevo; iMes = D.meses.length - 1; pintar(); } }).catch(() => {});
+      .then((nuevo) => { if (nuevo) { D = nuevo; enviado = ""; pintar(); } }).catch(() => {});
   }
 });
 
