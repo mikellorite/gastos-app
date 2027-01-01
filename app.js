@@ -1,6 +1,6 @@
 /* Roses Bank Registery. Descarga datos.enc (cifrado en el PC), lo descifra con tu contraseña en el propio
    iPhone y enseña resúmenes y gráficas. Los cambios (agrupar gastos, Bizums, categorías) se cifran con tu
-   contraseña y se dejan en tu repositorio privado de GitHub (D.repo_cambios); el PC los recoge cada 5 minutos
+   contraseña y se dejan en tu repositorio privado de GitHub (D.repo_cambios); el PC los recoge los domingos cada hora
    (movil.py sincronizar), los aplica y vuelve a publicar los datos. */
 "use strict";
 
@@ -333,7 +333,7 @@ function vGastos(m) {
   const lista = delMes.filter((g) => filtroCat === "Todas" || g.cat === filtroCat).sort((a, b) => b.f.localeCompare(a.f));
   const total = lista.reduce((s, g) => s + g.imp, 0);
   let html = `<div class="chips">${cats.map((c) => `<button class="chip ${c === filtroCat ? "activa" : ""}" data-cat="${esc(c)}">${c === "Todas" ? "Todas" : (ICONOS[c] || "") + " " + esc(c)}</button>`).join("")}</div>`;
-  if (enviado) html += `<div class="aviso">${esc(enviado)} Se verá aquí cuando el PC lo recoja (cada 5 minutos, si está encendido).</div>`;
+  if (enviado) html += `<div class="aviso">${esc(enviado)} Se verá aquí cuando el PC lo recoja (los domingos, de 9 a 23 h).</div>`;
   const ult = (D.cambios || []).slice(-3).reverse();
   if (ult.length) html += `<div class="aviso">${ult.map((c) => `${c.ok ? "✓" : "✕"} ${esc(c.msg)} <span class="suave">(${fechaCorta(c.t.slice(0, 10))} ${c.t.slice(11)})</span>`).join("<br>")}</div>`;
   html += modoSel
