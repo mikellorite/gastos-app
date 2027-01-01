@@ -1,6 +1,7 @@
 /* Roses Bank Registery. Descarga datos.enc (cifrado en el PC), lo descifra con tu contraseña en el propio
-   iPhone y enseña resúmenes y gráficas. Los cambios (agrupar gastos, Bizums) no salen a internet: la app abre
-   el Atajo de iOS «Gastos orden», que se los pasa al PC por Tailscale + SSH (movil.py). */
+   iPhone y enseña resúmenes y gráficas. Los cambios (agrupar gastos, Bizums, categorías) se cifran con tu
+   contraseña y se dejan en tu repositorio privado de GitHub (D.repo_cambios); el PC los recoge cada 5 minutos
+   (movil.py sincronizar), los aplica y vuelve a publicar los datos. */
 "use strict";
 
 const CLAVE_PASS = "gastos.pass";
@@ -28,7 +29,8 @@ let modoSel = false;          // eligiendo gastos para agrupar
 const elegidos = new Set();   // ids elegidos para agrupar
 const abiertos = new Set();   // ids con el desplegable abierto
 let enviado = "";             // último cambio mandado al PC
-const ATAJO = "Gastos orden";
+const CLAVE_TOKEN = "gastos.token";  // token de GitHub sólo para el repositorio privado de cambios
+let PASS = "";
 
 /* ------------------------------------------------------------------ */
 /* Datos: descarga + descifrado                                        */
@@ -66,6 +68,7 @@ async function entrar(pass, recordar) {
     try { D = await descifrar(sobre, pass); }
     catch { throw new Error("pass"); }
     if (recordar) lsSet(CLAVE_PASS, pass); else lsDel(CLAVE_PASS);
+    PASS = pass;
     iMes = Math.max(0, D.meses.length - 1);
     $("#bloqueo").hidden = true; $("#app").hidden = false;
     pintar();
@@ -330,7 +333,9 @@ function vGastos(m) {
   const lista = delMes.filter((g) => filtroCat === "Todas" || g.cat === filtroCat).sort((a, b) => b.f.localeCompare(a.f));
   const total = lista.reduce((s, g) => s + g.imp, 0);
   let html = `<div class="chips">${cats.map((c) => `<button class="chip ${c === filtroCat ? "activa" : ""}" data-cat="${esc(c)}">${c === "Todas" ? "Todas" : (ICONOS[c] || "") + " " + esc(c)}</button>`).join("")}</div>`;
-  if (enviado) html += `<div class="aviso">${esc(enviado)} Cuando el PC termine (1 o 2 minutos), cierra y vuelve a abrir la app para verlo.</div>`;
+  if (enviado) html += `<div class="aviso">${esc(enviado)} Se verá aquí cuando el PC lo recoja (cada 5 minutos, si está encendido).</div>`;
+  const ult = (D.cambios || []).slice(-3).reverse();
+  if (ult.length) html += `<div class="aviso">${ult.map((c) => `${c.ok ? "✓" : "✕"} ${esc(c.msg)} <span class="suave">(${fechaCorta(c.t.slice(0, 10))} ${c.t.slice(11)})</span>`).join("<br>")}</div>`;
   html += modoSel
     ? `<div class="barra-sel"><span>Toca los gastos que quieres juntar</span><button class="btn-sec" data-acc="cancelar-sel">Cancelar</button></div>`
     : `<div class="barra-sel"><span>Toca un gasto para ver su detalle</span><button class="btn-sec" data-acc="modo-sel">Agrupar gastos</button></div>`;
@@ -362,20 +367,68 @@ function detalleGasto(g) {
   if (g.biz) h += `<div class="cuenta"><span>Gastado ${fmt(g.bruto)} − Bizums ${fmt(g.biz.reduce((s, b) => s + b.imp, 0))}</span><b>${fmt(g.imp)}</b></div>`;
   h += `<div class="acciones"><button class="btn-sec" data-acc="bizum" data-g="${esc(g.id)}">+ Bizum recibido</button>
     <button class="btn-sec" data-acc="pendiente" data-g="${esc(g.id)}">+ Bizum que no ha llegado</button>
+    <button class="btn-sec" data-acc="cat" data-g="${esc(g.id)}">Cambiar categoría</button>
     ${g.id.startsWith("grp_") ? `<button class="btn-sec" data-acc="desagrupar" data-g="${esc(g.id)}">Desagrupar</button>` : ""}</div>`;
   return h + `</div>`;
 }
 
-/* ---------- Cambios: se mandan al PC por el Atajo ---------- */
+/* ---------- Cambios: se guardan cifrados en GitHub y el PC los recoge ---------- */
 const hex = (t) => Array.from(new TextEncoder().encode(t), (b) => b.toString(16).padStart(2, "0")).join("");
 const gastoPorId = (id) => D.gastos.find((g) => g.id === id);
 
-function enviar(orden, que) {
-  if (!confirm(`${que}\n\nSe abrirá el Atajo «${ATAJO}» para mandárselo al PC (tiene que estar encendido).`)) return;
+const b64e = (u8) => btoa(String.fromCharCode(...u8));
+
+async function cifrarOrden(orden) {   // mismo sobre que datos.enc: AES-GCM con clave PBKDF2 de tu contraseña
+  const sal = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(PASS), "PBKDF2", false, ["deriveKey"]);
+  const clave = await crypto.subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt: sal, iterations: 600000 },
+    base, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, clave, new TextEncoder().encode(JSON.stringify({ orden, t: new Date().toISOString() })));
+  return JSON.stringify({ v: 1, iter: 600000, salt: b64e(sal), iv: b64e(iv), ct: b64e(new Uint8Array(ct)) });
+}
+
+async function enviar(orden, que) {
+  if (!confirm(`¿${que[0].toUpperCase() + que.slice(1)}?`)) return;
+  let token = lsGet(CLAVE_TOKEN);
+  if (!token) {
+    token = (prompt("Pega el token de GitHub para guardar cambios (solo se guarda en este iPhone):") || "").trim();
+    if (!token) return;
+  }
+  const nombre = `cambios/${new Date().toISOString().replace(/[:.]/g, "-")}-${Math.random().toString(36).slice(2, 8)}.json`;
+  try {
+    const r = await fetch(`https://api.github.com/repos/${D.repo_cambios}/contents/${nombre}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json" },
+      body: JSON.stringify({ message: "Cambio desde la app", content: btoa(await cifrarOrden(orden)) }),
+    });
+    if (r.status === 401 || r.status === 403 || r.status === 404) {
+      lsDel(CLAVE_TOKEN);
+      alert("GitHub no acepta el token (¿caducado o sin permiso sobre el repositorio de cambios?). Vuelve a intentarlo y pega uno nuevo.");
+      return;
+    }
+    if (!r.ok) throw new Error(r.status);
+    lsSet(CLAVE_TOKEN, token);
+  } catch (e) {
+    alert("No he podido guardar el cambio. ¿Tienes conexión? Vuelve a intentarlo.");
+    return;
+  }
   enviado = `Enviado: ${que}.`;
   modoSel = false; elegidos.clear();
   pintar();
-  location.href = `shortcuts://run-shortcut?name=${encodeURIComponent(ATAJO)}&input=text&text=${encodeURIComponent(orden)}`;
+  esperarDatos();
+}
+
+// Tras mandar un cambio, mira cada 30 s si el PC ya ha publicado datos nuevos (durante 15 minutos)
+function esperarDatos() {
+  clearInterval(esperarDatos.t);
+  let n = 0;
+  esperarDatos.t = setInterval(async () => {
+    if (++n > 30 || !enviado) return clearInterval(esperarDatos.t);
+    try {
+      const s = await obtenerSobre();
+      if (s.generado !== D.generado) { D = await descifrar(s, PASS); enviado = ""; pintar(); clearInterval(esperarDatos.t); }
+    } catch {}
+  }, 30000);
 }
 
 // Bizums que se pueden añadir a un gasto: los sueltos (están en Ingresos) y los que ya compensan otro gasto
@@ -416,6 +469,12 @@ function accion(el) {
   }
   else if (a === "desvincular" && g) enviar(`desvincular ${g.id} ${b}`, `quitar ese Bizum de «${g.c}» (volverá a contar como ingreso)`);
   else if (a === "borrar" && g) enviar(`borrar ${b}`, `borrar el Bizum inventado de «${g.c}»`);
+  else if (a === "cat" && g) {
+    $("#hoja").innerHTML = `<div class="hoja-caja"><div class="hoja-cab"><b>Categoría de «${esc(g.c)}»</b><button data-acc="cerrar-hoja" class="btn-sec">Cerrar</button></div>
+      ${D.lista_cat.map((c) => `<button class="item toca" data-acc="elegir-cat" data-g="${esc(g.id)}" data-c="${esc(c)}"><div class="ico">${ICONOS[c] || "•"}</div><div class="txt"><div class="t1">${esc(c)}</div></div>${c === g.cat ? "✓" : ""}</button>`).join("")}</div>`;
+    $("#hoja").hidden = false;
+  }
+  else if (a === "elegir-cat" && g) { $("#hoja").hidden = true; if (el.dataset.c !== g.cat) enviar(`categoria ${g.id} ${hex(el.dataset.c)}`, `poner «${g.c}» en ${el.dataset.c}`); }
 }
 
 /* ---------- Bizum ---------- */
@@ -463,7 +522,7 @@ $("#form-pin").addEventListener("submit", (e) => {
   entrar($("#pin").value, $("#recordar").checked);
 });
 $("#btn-salir").addEventListener("click", () => {
-  lsDel(CLAVE_PASS); D = null; $("#pin").value = "";
+  lsDel(CLAVE_PASS); D = null; PASS = ""; $("#pin").value = "";
   $("#app").hidden = true; $("#bloqueo").hidden = false;
 });
 $("#mes-ant").addEventListener("click", () => { if (iMes > 0) { iMes--; pintar(); } });
